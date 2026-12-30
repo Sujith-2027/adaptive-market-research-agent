@@ -1,11 +1,13 @@
 """Dashboard engine: KPIs and charts computed in code, safe chat edits, themes, integrity checks, HTML export.
 The language model only proposes edits as JSON. This code validates and runs them. No model-written code is executed."""
-import re, json, html, copy
+import re, json, html, copy, random
 import numpy as np
 import pandas as pd
 import altair as alt
 from llm import llm, llm_json
 from pipeline import tidy, critique
+from looks import (LOOKS, choose_look, new_look, default_look, random_layout, look_css, header_html, text_on,
+                   kpi_style_css, role_profile, role_kind, ROLES, palette_for, mix, agg_for)
 
 THEMES = {
     "default": {"label": "Default", "accent": "#0072B2", "positive": "#2E7D32", "negative": "#C62828",
@@ -26,7 +28,7 @@ GOOD_DOWN_HINTS = ("cost", "expense", "churn", "loss", "return", "refund", "defe
 MEASURE_HINTS = ("revenue", "sales", "amount", "value", "total", "price", "profit", "cost", "expense")
 PII_HINTS = ("email", "phone", "mobile", "ssn", "aadhaar", "aadhar", "passport", "address", "dob", "birth",
              "password", "card_number", "iban", "pan_number")
-FINANCE_TYPES = ("financ", "bank", "invest", "account", "insur", "trading", "budget", "expense")
+FINANCE_TYPES = ("fintech", "payment", "financ", "bank", "invest", "account", "insur", "trading", "budget", "expense")
 CURRENCIES = {"₹": "₹", "$": "$", "€": "€", "£": "£", "": "", "inr": "₹", "usd": "$", "eur": "€", "gbp": "£"}
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -86,8 +88,22 @@ def fmt_value(v, kind, cur, style):
     return f"-{pre}{s}" if v < 0 else f"{pre}{s}"
 
 
+def look_of(spec):
+    return spec.get("look") or default_look()
+
+
+def subtitle(spec):
+    m = spec.get("meta") or {}
+    parts = [p for p in (m.get("role"), m.get("domain"), m.get("place")) if p]
+    return " | ".join(parts) or "Built from your uploaded data"
+
+
 def theme_ctx(spec):
     t = dict(THEMES.get(spec.get("theme", "default"), THEMES["default"]))
+    L = look_of(spec)
+    t.update({k: L[k] for k in ("accent", "accent2", "bg", "card", "text", "muted", "border", "font", "mode", "positive", "negative")})
+    t["look"] = L
+    t["palette"] = palette_for(L)
     t.update({k: v for k, v in (spec.get("colors") or {}).items() if v})
     sem = spec.get("sign_semantics")
     t["sign_semantics"] = t["finance"] if sem is None else bool(sem)
@@ -206,7 +222,8 @@ def clean_chart(c, df):
     return {"type": t, "x": x, "y": y, "agg": agg, "title": str(c.get("title") or "")[:90], "top_n": top_n,
             "sort": sort if sort in ("desc", "asc", "none") else "desc", "freq": freq,
             "zero_baseline": bool(c.get("zero_baseline", True)),
-            "filters": clean_filters(c.get("filters"), df)}
+            "filters": clean_filters(c.get("filters"), df),
+            "why": str(c.get("why") or "")[:160], "planned": bool(c.get("planned"))}
 
 
 def default_format(metric, col, cur):
@@ -245,7 +262,9 @@ def clean_kpi(k, df, cur=""):
     return {"label": label, "metric": m, "column": col, "column2": col2, "dim": dim,
             "format": fmt if fmt in ("number", "currency", "percent") else "number",
             "good": good if good in ("up", "down", "neutral") else "up",
-            "filters": clean_filters(k.get("filters"), df)}
+            "filters": clean_filters(k.get("filters"), df),
+            "why": str(k.get("why") or "")[:160], "planned": bool(k.get("planned")),
+            "agg": "mean" if k.get("agg") == "mean" else "sum"}
 
 
 # ---------- chart data and rendering ----------
@@ -256,7 +275,7 @@ def auto_title(c):
     by = "weekday" if c.get("freq") == "weekday" else ("month" if c.get("freq") == "month" else x)
     if not y or agg == "count":
         return f"Number of records by {by}"
-    return f"{agg.title()} of {h(y)} by {by}"
+    return f"{ {'mean': 'Average'}.get(agg, agg.title()) } of {h(y)} by {by}"
 
 
 def chart_data(df, c):
@@ -303,15 +322,19 @@ def chart_data(df, c):
     return pd.DataFrame({"x": s.index.astype(str), "y": s.values}), notes
 
 
-def build_chart(df, c, ctx):
+def build_chart(df, c, ctx, idx=0):
     data, notes = chart_data(df, c)
     if data.empty:
         return None, notes
     x_title = "weekday" if c.get("freq") == "weekday" else ("month" if c.get("freq") == "month" else h(c["x"]))
-    y_title = "Number of records" if (not c.get("y") or c["agg"] == "count") else f"{c['agg'].title()} of {h(c['y'])}"
+    y_title = "Number of records" if (not c.get("y") or c["agg"] == "count") else f"{ {'mean': 'Average'}.get(c['agg'], c['agg'].title()) } of {h(c['y'])}"
     signed = is_signed(c.get("y"), data["y"].values, ctx)
-    color = (alt.condition(alt.datum.y >= 0, alt.value(ctx["positive"]), alt.value(ctx["negative"]))
-             if signed else alt.value(ctx["accent"]))
+    base_c = ctx["palette"][idx % len(ctx["palette"])]
+    if signed:
+        color = alt.condition(alt.datum.y >= 0, alt.value(ctx["positive"]), alt.value(ctx["negative"]))
+    else:
+        # each chart gets its own hue, and bars shade by value, so colour adds meaning instead of decoration
+        color = alt.Color("y:Q", scale=alt.Scale(range=[mix(base_c, ctx["card"], 0.55), base_c]), legend=None)
     zero = c.get("zero_baseline", True)
     sub = []
     if c.get("filters"):
@@ -328,15 +351,15 @@ def build_chart(df, c, ctx):
         base = alt.Chart(data).encode(
             x=alt.X("x:T", title=x_title, axis=alt.Axis(format="%b %Y")),
             y=alt.Y("y:Q", title=y_title, scale=alt.Scale(zero=zero)))
-        parts = [base.mark_line(color=ctx["accent"]),
-                 base.mark_point(filled=True, size=55).encode(color=color, tooltip=[alt.Tooltip("x:T", title=x_title, format="%b %Y"), tips[1]])]
+        parts = [base.mark_line(color=base_c, strokeWidth=3),
+                 base.mark_point(filled=True, size=70).encode(color=color if signed else alt.value(base_c), tooltip=[alt.Tooltip("x:T", title=x_title, format="%b %Y"), tips[1]])]
         height = 300
     elif t == "hbar":
         enc = dict(x=alt.X("y:Q", title=y_title, scale=alt.Scale(zero=zero)), y=alt.Y("x:N", sort=None, title=x_title))
         base = alt.Chart(data)
         parts = [base.mark_bar().encode(color=color, tooltip=tips, **enc)]
         if len(data) <= 12:
-            parts.append(base.mark_text(align="left", dx=4, fontSize=11).encode(text=alt.Text("y:Q", format=lab_fmt), **enc))
+            parts.append(base.mark_text(align="left", dx=4, fontSize=11, color=ctx["text"]).encode(text=alt.Text("y:Q", format=lab_fmt), **enc))
         height = max(200, 30 * len(data))
     else:
         enc = dict(x=alt.X("x:N", sort=None, title=x_title, axis=alt.Axis(labelAngle=-30 if len(data) > 6 else 0)),
@@ -344,11 +367,17 @@ def build_chart(df, c, ctx):
         base = alt.Chart(data)
         parts = [base.mark_bar().encode(color=color, tooltip=tips, **enc)]
         if len(data) <= 12:
-            parts.append(base.mark_text(dy=-6, fontSize=11).encode(text=alt.Text("y:Q", format=lab_fmt), **enc))
+            parts.append(base.mark_text(dy=-6, fontSize=11, color=ctx["text"]).encode(text=alt.Text("y:Q", format=lab_fmt), **enc))
         height = 300
     if float(data["y"].min()) < 0 and t != "hbar":
         parts.append(alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#888888", strokeDash=[4, 3]).encode(y="y:Q"))
-    return alt.layer(*parts).properties(width="container", height=height, title=title), notes
+    chart = alt.layer(*parts).properties(width="container", height=height, title=title)
+    chart = (chart.configure(background=ctx["card"], font=ctx["font"])
+             .configure_axis(labelColor=ctx["text"], titleColor=ctx["text"], gridColor=ctx["border"],
+                             domainColor=ctx["border"], tickColor=ctx["border"])
+             .configure_title(color=ctx["text"], subtitleColor=ctx["muted"], anchor="start")
+             .configure_view(stroke=None))
+    return chart, notes
 
 
 # ---------- KPIs ----------
@@ -384,7 +413,7 @@ def compute_kpi(df, k, spec):
             out["note"] = f"Largest: {g.index[0]} (of {len(g)} {h(k['dim'])} groups)"
         else:
             dc = next(c for c in df.columns if kind_of(df[c]) == "date")
-            s, dropped = month_series(d, dc, col, "sum")
+            s, dropped = month_series(d, dc, col, k.get("agg", "sum"))
             if m == "mom_change" and len(s) >= 2:
                 last, prev = float(s.iloc[-1]), float(s.iloc[-2])
                 v = last
@@ -393,7 +422,8 @@ def compute_kpi(df, k, spec):
                     out["delta"] = f"{(last - prev) / abs(prev) * 100:+.1f}% vs {s.index[-2]:%b %Y}"
                 out["note"] = f"{s.index[-1]:%b %Y}, latest complete month"
             elif m == "yoy_change" and len(s) >= 24:
-                last, prev = float(s.iloc[-12:].sum()), float(s.iloc[-24:-12].sum())
+                pick = (lambda x: x.mean()) if k.get("agg") == "mean" else (lambda x: x.sum())
+                last, prev = float(pick(s.iloc[-12:])), float(pick(s.iloc[-24:-12]))
                 v = last
                 out["value"] = fmt(last)
                 if prev:
@@ -440,44 +470,96 @@ def _add_kpi(spec, df, **k):
     spec["kpis"].append(kk)
 
 
-def default_spec(df, stats, btype=""):
+WHY = {
+    "sum": "The headline total. Every other number is read against it.",
+    "mean": "The typical value per record. It separates 'many records' from 'large records'.",
+    "median": "The middle value per record. It is not pulled around by a few extreme records.",
+    "count": "How many records stand behind these numbers, so small samples are not over-trusted.",
+    "nunique": "How many different items there are.",
+    "top_share": "How dependent the total is on one group. A high share is a hidden risk.",
+    "mom_change": "Compares the latest complete month with the one before. Partial months are ignored.",
+    "yoy_change": "Compares the last 12 complete months with the 12 before, which removes seasonality.",
+    "ratio": "A ratio of two totals, such as a margin. It shows efficiency, not just size.",
+}
+
+
+def why_for(item):
+    if item.get("why"):
+        return item["why"]
+    if "metric" in item:
+        return WHY.get(item["metric"], "")
+    t = item["type"]
+    if t == "line" or (t == "bar" and item.get("freq") == "month"):
+        return "Shows the direction over time. Incomplete first or last months are left out so a part month never looks like a drop."
+    if t == "hist":
+        return "Shows how values are spread and reveals outliers that an average hides."
+    if item.get("freq") == "weekday":
+        return "Shows which weekdays are busier, useful for staffing and timing."
+    return f"Shows which {h(item['x'])} groups contribute most, so you know where to focus."
+
+
+def default_spec(df, stats, btype="", role=""):
+    rng = random.SystemRandom()
+    prof = role_profile(role)
     cur = df.attrs.get("currency", "unknown")
     cur = "" if cur == "unknown" else cur
     measure = stats.get("main_measure")
-    pre = f"{measure}_total_by_"
-    dims = [k[len(pre):] for k in stats if measure and k.startswith(pre)]
+    agg = agg_for(measure) if measure else "sum"
+    pres = (f"{measure}_total_by_", f"{measure}_average_by_")
+    dims = [k[len(p):] for k in stats if measure for p in pres if k.startswith(p)]
     dates = [c for c in df.columns if kind_of(df[c]) == "date"]
-    finance = (any(x in (btype or "") for x in FINANCE_TYPES)
+    finance = (any(x in (btype or "") for x in FINANCE_TYPES) or "financ" in str(role).lower()
                or any(any(x in c for x in ("profit", "pnl", "net_income", "variance")) for c in df.columns))
     spec = {"theme": "finance" if finance else "default", "currency": cur, "colors": {}, "kpis": [], "charts": [],
-            "number_style": "indian" if cur == "₹" else "intl", "next_id": 1}
+            "number_style": "indian" if cur == "₹" else "intl", "next_id": 1, "look": new_look(rng=rng),
+            "explain": prof["explain"], "headline": "", "meta": {"role": str(role or "")}}
     if not measure:
         _add_kpi(spec, df, label="Records", metric="count")
         return spec
-    _add_kpi(spec, df, label=f"Total {h(measure)}", metric="sum", column=measure)
-    _add_kpi(spec, df, label=f"Average {h(measure)} per record", metric="mean", column=measure)
-    _add_kpi(spec, df, label="Records", metric="count")
-    if dims:
-        _add_kpi(spec, df, label=f"Top {h(dims[0])} share of {h(measure)}", metric="top_share", column=measure, dim=dims[0])
     profit = next((c for c in df.columns if kind_of(df[c]) == "num" and any(x in c for x in ("profit", "net_income", "pnl"))), None)
+    months = len(month_series(df, dates[0], measure, "sum")[0]) if dates else 0
+    if agg == "sum":
+        _add_kpi(spec, df, label=f"Total {h(measure)}", metric="sum", column=measure)
+    else:
+        _add_kpi(spec, df, label=f"Average {h(measure)}", metric="mean", column=measure)
+    if months >= 3:
+        _add_kpi(spec, df, label=f"Latest month {h(measure)}", metric="mom_change", column=measure, agg=agg)
+    if months >= 24:
+        _add_kpi(spec, df, label=f"12-month {h(measure)}", metric="yoy_change", column=measure, agg=agg)
     if profit:
         _add_kpi(spec, df, label=f"Total {h(profit)}", metric="sum", column=profit)
         if profit != measure:
             _add_kpi(spec, df, label=f"{h(profit).title()} margin", metric="ratio", column=profit, column2=measure)
+    if dims and agg == "sum":
+        _add_kpi(spec, df, label=f"Top {h(dims[0])} share of {h(measure)}", metric="top_share", column=measure, dim=dims[0])
+    if agg == "sum":
+        _add_kpi(spec, df, label=f"Average {h(measure)} per record", metric="mean", column=measure)
+    else:
+        _add_kpi(spec, df, label=f"Median {h(measure)}", metric="median", column=measure)
+    _add_kpi(spec, df, label="Records", metric="count")
+    spec["kpis"] = spec["kpis"][:prof["max_kpis"]]
     if dates:
-        s, _ = month_series(df, dates[0], measure, "sum")
-        if len(s) >= 3:
-            _add_kpi(spec, df, label=f"Latest month {h(measure)}", metric="mom_change", column=measure)
-        if len(s) >= 24:
-            _add_kpi(spec, df, label=f"12-month {h(measure)}", metric="yoy_change", column=measure)
-    spec["kpis"] = spec["kpis"][:6]
-    for d in dims[:3]:
-        _add_chart(spec, df, type="hbar" if df[d].nunique() > 6 else "bar", x=d, y=measure, agg="sum")
-    if dates:
-        _add_chart(spec, df, type="line", x=dates[0], y=measure, agg="sum")
-    if profit and dims:
-        _add_chart(spec, df, type="bar" if df[dims[0]].nunique() <= 6 else "hbar", x=dims[0], y=profit, agg="sum")
+        _add_chart(spec, df, type="line", x=dates[0], y=measure, agg=agg)
+    for i, dm in enumerate(dims[:3]):
+        few = df[dm].nunique() <= 6
+        _add_chart(spec, df, type=rng.choice(["bar", "hbar"]) if few else "hbar", x=dm, y=measure, agg=agg)
+        if i == 0 and profit:
+            _add_chart(spec, df, type="bar" if few else "hbar", x=dm, y=profit, agg="sum")
+    spec["charts"] = spec["charts"][:prof["max_charts"]]
     return spec
+
+
+def empty_spec(role="", meta=None, finance=False):
+    prof = role_profile(role)
+    return {"theme": "finance" if finance else "default", "currency": "", "colors": {}, "kpis": [], "charts": [],
+            "number_style": "intl", "next_id": 1, "look": new_look(), "explain": prof["explain"], "headline": "",
+            "meta": dict(meta or {"role": role})}
+
+
+def blank_spec(ours):
+    s = copy.deepcopy(ours)
+    s.update({"kpis": [], "charts": [], "next_id": 1, "headline": ""})
+    return s
 
 
 def chart_key(c):
@@ -633,6 +715,29 @@ def _apply_one(spec, op, df, report_reqs):
             raise ValueError("number style must be intl or indian")
         spec["number_style"] = s
         return f"Number style set to {s} (" + ("lakh and crore" if s == "indian" else "thousand, million, billion") + ")"
+    if name == "set_look":
+        old = look_of(spec)
+        new = choose_look(name=op.get("name"), mode=op.get("mode"), color=op.get("color"), avoid=old["name"])
+        new["layout"] = dict(old.get("layout") or random_layout())
+        spec["look"] = new
+        return f"Changed the look to {new['name']} ({new['mode']})"
+    if name == "shuffle_look":
+        spec["look"] = new_look(avoid=look_of(spec)["name"])
+        return f"Shuffled to a new look: {spec['look']['name']}"
+    if name == "set_layout":
+        look = dict(look_of(spec))
+        lay = dict(look.get("layout") or random_layout())
+        if "chart_columns" in op:
+            lay["chart_cols"] = max(1, min(3, int(op["chart_columns"])))
+        if "kpi_columns" in op:
+            lay["kpi_cols"] = 3 if int(op["kpi_columns"]) <= 3 else 4
+        if "hero_chart" in op:
+            lay["hero"] = bool(op["hero_chart"])
+        if op.get("header") in ("banner", "plain", "underline"):
+            lay["header"] = op["header"]
+        look["layout"] = lay
+        spec["look"] = look
+        return "Updated the layout"
     if name == "rewrite_report":
         ins = str(op.get("instruction", "")).strip()
         if not ins:
@@ -670,6 +775,8 @@ ACTIONS (each is an object with "op"):
 - update_kpi: ref plus fields to change. remove_kpi: ref
 - set_theme: theme (default|finance|mono). set_colors: positive, negative, accent as #RRGGBB. set_sign_colors: enabled (true|false) for green gains and red losses
 - set_currency: symbol (one of ₹ $ € £ or empty). set_number_style: style (intl|indian)
+- set_look: name (one of __LOOKS__) or mode (dark|light) or color (blue, purple, orange, pink, grey, brown, black, white). Use it for requests such as "change the theme to black"
+- shuffle_look: no fields (a new random look and layout). set_layout: chart_columns (1|2|3), kpi_columns (3|4), hero_chart (true|false), header (banner|plain|underline)
 - rewrite_report: instruction (what to change in the written report, for example shorter, for executives, remove a section)
 
 RULES (professional ethics, always follow):
@@ -678,7 +785,8 @@ RULES (professional ethics, always follow):
 3. Use green and red only for gains and losses (positive and negative values), never to rank ordinary categories.
 4. Do not chart personal identifiers (names, emails, phones, addresses, ID numbers).
 5. Do not assume a currency. Use set_currency only if the person states one.
-6. Use only column names from COLUMNS. If a request is unclear, ask one short question and return no actions.
+6. Changing the look (colors, fonts, layout) never changes the data. Green and red stay reserved for gains and losses in every look.
+7. Use only column names from COLUMNS. If a request is unclear, ask one short question and return no actions.
 
 COLUMNS: __COLS__
 CURRENT CHARTS: __CHARTS__
@@ -693,7 +801,7 @@ PERSON'S MESSAGE: __MSG__"""
 def chat_turn(message, spec, df, stats, history):
     cols = {c: kind_of(df[c]) for c in df.columns}
     kv = [f"{r['label']}: {r['value']} {r['delta'] or ''}".strip() for r in (compute_kpi(df, k, spec) for k in spec["kpis"])]
-    p = (CHAT_PROMPT.replace("__COLS__", json.dumps(cols))
+    p = (CHAT_PROMPT.replace("__LOOKS__", ", ".join(l["name"] for l in LOOKS)).replace("__COLS__", json.dumps(cols))
          .replace("__CHARTS__", json.dumps([{k: c.get(k) for k in ("id", "title", "type", "x", "y", "agg")} for c in spec["charts"]]))
          .replace("__KPIS__", json.dumps([{k: x.get(k) for k in ("id", "label", "metric", "column")} for x in spec["kpis"]]))
          .replace("__THEME__", spec.get("theme", "default")).replace("__CUR__", spec.get("currency") or "unknown")
@@ -765,39 +873,44 @@ def _vega_scripts():
 
 def export_html(df, spec, title, report_md=""):
     ctx, esc = theme_ctx(spec), html.escape
+    L = ctx["look"]
+    lay = L["layout"]
     cards = ""
-    for k in spec["kpis"]:
+    for ki, k in enumerate(spec["kpis"]):
         r = compute_kpi(df, k, spec)
-        cls = ""
-        if r["delta"] and r["delta_color"] != "off":
+        delta = ""
+        if r["delta"]:
             neg = r["delta"].startswith("-")
-            cls = ctx["negative"] if (neg != (r["delta_color"] == "inverse")) else ctx["positive"]
-        delta = f'<div class="kd" style="color:{cls}">{"&#9660;" if r["delta"] and r["delta"].startswith("-") else "&#9650;"} {esc(r["delta"])}</div>' if r["delta"] else ""
+            col = L["muted"] if r["delta_color"] == "off" else (ctx["negative"] if (neg != (r["delta_color"] == "inverse")) else ctx["positive"])
+            delta = f'<div class="kd" style="color:{col}">{"&#9660;" if neg else "&#9650;"} {esc(r["delta"])}</div>'
         stat = ""
         if r.get("status"):
             col = ctx["positive"] if r.get("status_positive") else ctx["negative"]
             stat = f'<div class="kd" style="color:{col}">{"&#9650;" if r.get("status_positive") else "&#9660;"} {esc(r["status"])}</div>'
-        cards += f'<div class="kpi"><div class="kl">{esc(r["label"])}</div><div class="kv">{esc(r["value"])}</div>{delta}{stat}<div class="kn">{esc(r["note"])}</div></div>'
+        cards += f'<div class="kpi" style="{kpi_style_css(L, ctx["palette"][ki % len(ctx["palette"])])}"><div class="kl">{esc(r["label"])}</div><div class="kv">{esc(r["value"])}</div>{delta}{stat}<div class="kn">{esc(r["note"])}</div></div>'
     blocks, embeds = "", ""
     for i, c in enumerate(spec["charts"]):
-        chart, notes = build_chart(df, c, ctx)
+        chart, notes = build_chart(df, c, ctx, i)
         if chart is None:
             continue
-        blocks += f'<div class="card"><div id="v{i}"></div>' + "".join(f'<p class="note">{esc(n)}</p>' for n in notes) + "</div>"
-        js = json.dumps(chart.to_dict()).replace("</", "<\\/")
-        embeds += f'vegaEmbed("#v{i}", {js}, {{actions:false}});\n'
+        hero = " hero" if (lay["hero"] and i == 0 and len(spec["charts"]) >= 3) else ""
+        why = f'<p class="note">Why it is here: {esc(why_for(c))}</p>' if spec.get("explain") else ""
+        blocks += f'<div class="card{hero}"><div id="v{i}"></div>{why}' + "".join(f'<p class="note">{esc(n)}</p>' for n in notes) + "</div>"
+        embeds += f'vegaEmbed("#v{i}", {json.dumps(chart.to_dict()).replace("</", "<\\/")}, {{actions:false}});\n'
     srcs = "".join(f'<script src="{esc(s)}"></script>' for s in _vega_scripts())
     review = "".join(f"<li>{esc(w)}</li>" for w in ethics_review(df, spec))
+    head = header_html(L, title, subtitle(spec), spec.get("headline") or "")
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(title)}</title>{srcs}
-<style>body{{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#f5f6f8;color:#1b1f23}}
-main{{max-width:1180px;margin:auto;padding:24px}}h1{{margin:0 0 4px}}.sub{{color:#57606a;margin-bottom:20px}}
-.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:20px}}
-.kpi,.card{{background:#fff;border:1px solid #d8dee4;border-radius:10px;padding:14px}}
-.kl{{color:#57606a;font-size:13px}}.kv{{font-size:28px;font-weight:600;margin:4px 0}}.kd{{font-size:13px;font-weight:600}}
-.kn{{color:#6e7781;font-size:12px;margin-top:4px}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:14px}}
-.note{{color:#6e7781;font-size:12px;margin:6px 0 0}}.foot{{margin-top:22px;color:#57606a;font-size:13px}}</style></head>
-<body><main><h1>{esc(title)}</h1><div class="sub">Source: your uploaded data, {len(df):,} rows after cleaning. Web facts are not charted here.</div>
+<style>body{{font-family:{L["font"]};margin:0;background:{L["bg"]};color:{L["text"]}}}
+main{{max-width:1180px;margin:auto;padding:24px}}
+.kpis{{display:grid;grid-template-columns:repeat({lay["kpi_cols"]},1fr);gap:12px;margin-bottom:18px}}
+.kpi{{{kpi_style_css(L)}}}.card{{background:{L["card"]};border:1px solid {L["border"]};border-radius:{L["radius"]}px;padding:10px}}
+.kl{{color:{L["muted"]};font-size:13px}}.kv{{font-size:28px;font-weight:600;margin:4px 0}}.kd{{font-size:13px;font-weight:600}}
+.kn{{color:{L["muted"]};font-size:12px;margin-top:4px}}.grid{{display:grid;grid-template-columns:repeat({lay["chart_cols"]},1fr);gap:14px}}
+.hero{{grid-column:1/-1}}.note{{color:{L["muted"]};font-size:12px;margin:6px 0 0}}.foot{{margin-top:22px;color:{L["muted"]};font-size:13px}}
+@media(max-width:800px){{.kpis,.grid{{grid-template-columns:1fr}}}}</style></head>
+<body><main>{head}<div class="sub" style="color:{L["muted"]};margin-bottom:14px">Source: your uploaded data, {len(df):,} rows after cleaning. Web facts are not charted here.</div>
 <div class="kpis">{cards}</div><div class="grid">{blocks}</div>
 <div class="foot"><b>Integrity notes</b><ul>{review}</ul></div></main>
 <script>{embeds}</script></body></html>"""

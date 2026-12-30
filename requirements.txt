@@ -7,3 +7,8 @@ ddgs
 tavily-python
 python-dotenv
 streamlit
+pyarrow
+lxml
+xlrd
+altair
+fpdf2
