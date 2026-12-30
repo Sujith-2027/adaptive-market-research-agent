@@ -896,7 +896,8 @@ def export_html(df, spec, title, report_md=""):
         hero = " hero" if (lay["hero"] and i == 0 and len(spec["charts"]) >= 3) else ""
         why = f'<p class="note">Why it is here: {esc(why_for(c))}</p>' if spec.get("explain") else ""
         blocks += f'<div class="card{hero}"><div id="v{i}"></div>{why}' + "".join(f'<p class="note">{esc(n)}</p>' for n in notes) + "</div>"
-        embeds += f'vegaEmbed("#v{i}", {json.dumps(chart.to_dict()).replace("</", "<\\/")}, {{actions:false}});\n'
+        spec = json.dumps(chart.to_dict()).replace("</", "<\\/")
+        embeds += f'vegaEmbed("#v{i}", {spec}, {{actions:false}});\n'
     srcs = "".join(f'<script src="{esc(s)}"></script>' for s in _vega_scripts())
     review = "".join(f"<li>{esc(w)}</li>" for w in ethics_review(df, spec))
     head = header_html(L, title, subtitle(spec), spec.get("headline") or "")
